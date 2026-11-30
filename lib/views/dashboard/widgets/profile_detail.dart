@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:collection/collection.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/state.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
+import 'package:fl_clash/views/config/scripts.dart';
 import 'package:fl_clash/views/profiles/preview.dart';
 import 'package:fl_clash/views/profiles/profiles.dart';
 import 'package:fl_clash/views/proxies/providers.dart';
@@ -155,6 +155,18 @@ class _ProfileDetailSheetState extends ConsumerState<ProfileDetailSheet>
     );
   }
 
+  void _handleScriptChange(Profile profile, int? scriptId) {
+    if (profile.scriptId == scriptId) {
+      return;
+    }
+    ref.read(profilesProvider.notifier).updateProfile(profile.id, (state) {
+      return state.copyWith(scriptId: scriptId);
+    });
+    ref
+        .read(setupActionProvider.notifier)
+        .applyProfileDebounce(silence: true);
+  }
+
   @override
   Widget build(BuildContext context) {
     watchConfigCounts();
@@ -164,13 +176,10 @@ class _ProfileDetailSheetState extends ConsumerState<ProfileDetailSheet>
     }
     final providers = ref.watch(providersProvider);
     final isUpdating = ref.watch(isUpdatingProvider(profile.updatingKey));
-    final scriptLabel = ref.watch(
-      scriptsProvider.select(
-        (state) => state.value
-            ?.firstWhereOrNull((item) => item.id == profile.scriptId)
-            ?.label,
-      ),
-    );
+    final scriptLabels = {
+      for (final script in ref.watch(scriptsProvider).value ?? const [])
+        script.id: script.label,
+    };
     final appLocalizations = context.appLocalizations;
     final subscriptionInfo = profile.subscriptionInfo;
     return Scaffold(
@@ -227,11 +236,23 @@ class _ProfileDetailSheetState extends ConsumerState<ProfileDetailSheet>
                             lastUpdateDate: profile.lastUpdateDate,
                           ),
                         ),
-                        if (profile.type != ProfileType.custom)
-                          _InfoRow(
-                            label: appLocalizations.extendScript,
-                            value: Text(scriptLabel ?? appLocalizations.none),
+                        if (profile.type != ProfileType.custom) ...[
+                          ListItem<int?>.options(
+                            title: Text(appLocalizations.extendScript),
+                            options: [null, ...scriptLabels.keys],
+                            sectionStarts: {...scriptLabels.keys.take(1)},
+                            value: scriptLabels.containsKey(profile.scriptId)
+                                ? profile.scriptId
+                                : null,
+                            textBuilder: (id) =>
+                                scriptLabels[id] ?? appLocalizations.none,
+                            onChanged: (id) => _handleScriptChange(profile, id),
                           ),
+                          ListItem.open(
+                            title: Text(appLocalizations.goToConfigureScript),
+                            widget: const ScriptsView(),
+                          ),
+                        ],
                       ],
                     ),
                   ],
