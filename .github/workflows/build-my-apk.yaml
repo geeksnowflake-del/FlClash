@@ -2,6 +2,11 @@ name: Build My APK
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 20 * * *'
+
+permissions:
+  contents: write
 
 env:
   FLUTTER_VERSION: '3.50.1'
@@ -13,31 +18,107 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           submodules: recursive
 
+      - name: Sync with upstream
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git remote add upstream https://github.com/concord-net/FlClash.git
+          git fetch upstream main
+          behind=$(git rev-list --count HEAD..upstream/main)
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          if [ "$behind" -eq 0 ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream; skipping scheduled build."
+            exit 0
+          fi
+          if [ "$behind" -gt 0 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git merge --no-edit upstream/main
+            git submodule update --init --recursive
+            git push origin HEAD:main || echo "::warning::Auto-push skipped (upstream may have modified workflow files); continuing build."
+          fi
+          name="$(sed -n 's/^version: \([^+]*\)+.*/\1/p' pubspec.yaml)"
+          committed="$(sed -n 's/^version: .*+\([0-9]*\)$/\1/p' pubspec.yaml)"
+          build="$(date -u +%Y%m%d%H)"
+          if ((build <= ${committed:-0})); then
+            build=$((committed + 1))
+          fi
+          release_tag="v${name}-custom.${build}"
+          echo "version_name=$name" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "schedule" ] && gh release view "$release_tag" >/dev/null 2>&1; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Release $release_tag already exists; skipping."
+            exit 0
+          fi
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Bump build number
+        if: steps.sync.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          version="${{ steps.sync.outputs.version_name }}+${{ steps.sync.outputs.build_number }}"
+          sed "s/^version: .*/version: $version/" pubspec.yaml > pubspec.yaml.tmp
+          mv pubspec.yaml.tmp pubspec.yaml
+          echo "Building version $version (tag ${{ steps.sync.outputs.release_tag }})"
+
+      - name: Setup Android Signing
+        if: steps.sync.outputs.should_build == 'true'
+        shell: bash
+        env:
+          MY_KEYSTORE: ${{ secrets.MY_KEYSTORE }}
+          MY_KEY_ALIAS: ${{ secrets.MY_KEY_ALIAS }}
+          MY_STORE_PASSWORD: ${{ secrets.MY_STORE_PASSWORD }}
+          MY_KEY_PASSWORD: ${{ secrets.MY_KEY_PASSWORD }}
+        run: |
+          if [ -n "$MY_KEYSTORE" ] && [ -n "$MY_KEY_ALIAS" ] && [ -n "$MY_STORE_PASSWORD" ] && [ -n "$MY_KEY_PASSWORD" ]; then
+            echo "$MY_KEYSTORE" | base64 --decode > android/app/keystore.jks
+            {
+              echo "keyAlias=$MY_KEY_ALIAS"
+              echo "storePassword=$MY_STORE_PASSWORD"
+              echo "keyPassword=$MY_KEY_PASSWORD"
+            } >> android/local.properties
+            echo "Fixed release signing enabled."
+          else
+            echo "MY_KEYSTORE secrets not configured; building with default .dev debug signing."
+          fi
+
       - name: Setup Go
-        uses: actions/setup-go@v5
+        if: steps.sync.outputs.should_build == 'true'
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: core/go.sum
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        if: steps.sync.outputs.should_build == 'true'
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Setup Gradle
+        if: steps.sync.outputs.should_build == 'true'
         uses: gradle/actions/setup-gradle@v6
 
       - name: Setup Flutter
+        if: steps.sync.outputs.should_build == 'true'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
       - name: Setup NDK
+        if: steps.sync.outputs.should_build == 'true'
         uses: nttld/setup-ndk@v1
         id: build-ndk
         with:
@@ -46,11 +127,13 @@ jobs:
           link-to-sdk: true
 
       - name: Get Flutter Dependency
+        if: steps.sync.outputs.should_build == 'true'
         run: |
           flutter --version
           flutter pub get
 
       - name: Fetch CA certificates
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         env:
           CA_BUNDLE: cacert-2026-09-25.pem
@@ -61,13 +144,19 @@ jobs:
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
       - name: Build Android APK (arm64)
+        if: steps.sync.outputs.should_build == 'true'
         env:
           ANDROID_NDK_HOME: ${{ steps.build-ndk.outputs.ndk-path }}
-        run: dart tool/package.dart android --arch arm64 -v
+        run: dart tool/package.dart android --arch arm64 --tag "${{ steps.sync.outputs.release_tag }}" --env stable -v
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Publish APK to Releases
+        if: steps.sync.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
         with:
-          name: FlClash-android-arm64
-          path: ./dist/*.apk
-          overwrite: true
+          tag_name: ${{ steps.sync.outputs.release_tag }}
+          name: FlClash Custom (${{ steps.sync.outputs.release_tag }})
+          prerelease: false
+          files: |
+            ./dist/*.apk
+            ./dist/*-SHA256SUMS
+          make_latest: true

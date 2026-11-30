@@ -162,9 +162,7 @@ class _ProfileDetailSheetState extends ConsumerState<ProfileDetailSheet>
     ref.read(profilesProvider.notifier).updateProfile(profile.id, (state) {
       return state.copyWith(scriptId: scriptId);
     });
-    ref
-        .read(setupActionProvider.notifier)
-        .applyProfileDebounce(silence: true);
+    ref.read(setupActionProvider.notifier).applyProfileDebounce(silence: true);
   }
 
   @override
